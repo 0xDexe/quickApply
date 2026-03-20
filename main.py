@@ -2,6 +2,7 @@ import sys
 import signal
 import asyncio
 import argparse
+import random
 from datetime import datetime
 from playwright.async_api import async_playwright
 
@@ -101,6 +102,23 @@ async def run_scrape():
              f"(company_site={company_site}, easy_apply={easy_apply})")
 
 
+async def run_retrigger():
+    blocked = db.fetch_all(
+        """SELECT id, url, title, company, platform, apply_method, company_careers_url
+           FROM jobs WHERE applied = -2 ORDER BY score DESC"""
+    )
+    if not blocked:
+        log.info("No captcha-blocked jobs to retrigger")
+        return
+
+    log.info(f"Retriggering {len(blocked)} captcha-blocked jobs")
+    for job in blocked:
+        db.execute("UPDATE jobs SET applied = 0 WHERE id = ?", (job["id"],))
+        log.info(f"  Reset: [{job['company']}] {job['title']} ({job['apply_method']})")
+
+    log.info("All blocked jobs reset to pending, they will be picked up in the next apply cycle")
+
+
 async def run_apply():
     global linkedin_apps_today, company_apps_today
     cfg = get_config()
@@ -113,16 +131,16 @@ async def run_apply():
     if company_apps_today < company_max:
         company_pending = db.fetch_all(
             """SELECT id, url, title, company, platform, apply_method, company_careers_url
-               FROM jobs WHERE matched = 1 AND applied = 0 AND apply_method = 'company_site'
-               ORDER BY score DESC LIMIT ?""",
+               FROM jobs WHERE matched = 1 AND applied IN (0, -2) AND apply_method = 'company_site'
+               ORDER BY applied ASC, score DESC LIMIT ?""",
             (company_max - company_apps_today,)
         )
 
     if linkedin_apps_today < linkedin_max:
         linkedin_pending = db.fetch_all(
             """SELECT id, url, title, company, platform, apply_method, company_careers_url
-               FROM jobs WHERE matched = 1 AND applied = 0 AND apply_method = 'linkedin_easy_apply'
-               ORDER BY score DESC LIMIT ?""",
+               FROM jobs WHERE matched = 1 AND applied IN (0, -2) AND apply_method = 'linkedin_easy_apply'
+               ORDER BY applied ASC, score DESC LIMIT ?""",
             (linkedin_max - linkedin_apps_today,)
         )
 
@@ -148,7 +166,9 @@ async def run_apply():
 async def _apply_to_job(job, method: str):
     global linkedin_apps_today, company_apps_today
 
-    log.info(f"Applying [{method}]: [{job['company']}] {job['title']}")
+    company = job["company"] or ""
+    title = job["title"] or ""
+    log.info(f"Applying [{method}]: [{company}] {title}")
 
     scraper = None
     for s in scrapers:
@@ -163,13 +183,16 @@ async def _apply_to_job(job, method: str):
     try:
         if method == "company_site" and job["company_careers_url"]:
             result = await filler.apply_company_site(
-                scraper.context, job["id"], job["company_careers_url"]
+                scraper.context, job["id"], job["company_careers_url"],
+                company=company, title=title
             )
         else:
             page = scraper.context.pages[0] if scraper.context.pages else await scraper.context.new_page()
             await page.goto(job["url"], wait_until="domcontentloaded", timeout=30000)
             await page.wait_for_timeout(2000)
-            result = await filler.apply_linkedin_easy(page, job["id"])
+            result = await filler.apply_linkedin_easy(
+                page, job["id"], company=company, title=title
+            )
 
         if result["status"] == "filled":
             db.execute("UPDATE jobs SET applied = 1 WHERE id = ?", (job["id"],))
@@ -178,10 +201,13 @@ async def _apply_to_job(job, method: str):
             else:
                 linkedin_apps_today += 1
             log.info(
-                f"Applied: [{job['company']}] {job['title']} via {method} "
+                f"Applied: [{company}] {title} via {method} "
                 f"(fields={result['fields_filled']}, resume={result['resume_uploaded']}) "
                 f"[linkedin={linkedin_apps_today}, company={company_apps_today}]"
             )
+        elif result["status"] == "captcha_blocked":
+            db.execute("UPDATE jobs SET applied = -2 WHERE id = ?", (job["id"],))
+            log.warning(f"CAPTCHA blocked: [{company}] {title} -- retrigger with: python main.py --retrigger")
         else:
             db.execute("UPDATE jobs SET applied = -1 WHERE id = ?", (job["id"],))
             log.warning(f"Apply failed: {result.get('error', 'unknown')}")
@@ -192,7 +218,6 @@ async def _apply_to_job(job, method: str):
 
     await asyncio.sleep(random.uniform(3, 8))
 
-import random
 
 def scrape_sync():
     asyncio.get_event_loop().run_until_complete(run_scrape())
@@ -207,6 +232,7 @@ def print_summary():
     matched = db.fetch_one("SELECT COUNT(*) as c FROM jobs WHERE matched = 1")["c"]
     applied = db.fetch_one("SELECT COUNT(*) as c FROM jobs WHERE applied = 1")["c"]
     failed = db.fetch_one("SELECT COUNT(*) as c FROM jobs WHERE applied = -1")["c"]
+    captcha_blocked = db.fetch_one("SELECT COUNT(*) as c FROM jobs WHERE applied = -2")["c"]
     li_applied = db.fetch_one("SELECT COUNT(*) as c FROM applications WHERE apply_method = 'linkedin_easy_apply'")["c"]
     co_applied = db.fetch_one("SELECT COUNT(*) as c FROM applications WHERE apply_method = 'company_site'")["c"]
     cs = cache_stats()
@@ -220,9 +246,9 @@ def print_summary():
     log.info(f"    LinkedIn Easy:     {li_applied}")
     log.info(f"    Company site:      {co_applied}")
     log.info(f"  Failed:              {failed}")
+    log.info(f"  CAPTCHA blocked:     {captcha_blocked}")
     log.info(f"  Today: linkedin={linkedin_apps_today}, company={company_apps_today}")
-    log.info(f"  Cache entries:       {cs['total_entries']}")
-    log.info(f"  Cache hits:          {cs['total_hits']}")
+    log.info(f"  Field cache:         {cs['total_entries']} entries, {cs['total_hits']} hits")
     log.info("=" * 60)
 
 
@@ -238,18 +264,29 @@ def shutdown(signum=None, frame=None):
 def main():
     parser = argparse.ArgumentParser(description="QuickApply - automated job application engine")
     parser.add_argument("--parse-resume", action="store_true",
-                        help="Parse resume PDF and populate config.yaml with extracted info")
+                        help="Parse resume PDF and populate config.yaml")
     parser.add_argument("--parse-resume-overwrite", action="store_true",
-                        help="Same as --parse-resume but overwrites existing values")
+                        help="Parse resume and overwrite existing config values")
     parser.add_argument("--scrape-only", action="store_true",
                         help="Run one scrape cycle and exit")
     parser.add_argument("--no-apply", action="store_true",
                         help="Scrape on schedule but never auto-apply")
+    parser.add_argument("--retrigger", action="store_true",
+                        help="Reset all captcha-blocked jobs back to pending")
     parser.add_argument("--resume", type=str, default=None,
                         help="Path to resume PDF (overrides config)")
     args = parser.parse_args()
 
     log.info("QuickApply starting")
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    if args.retrigger:
+        loop.run_until_complete(run_retrigger())
+        db.close()
+        dump_logs()
+        return
 
     if args.parse_resume or args.parse_resume_overwrite:
         resume_path = args.resume or config["user"].get("resume_path")
@@ -276,14 +313,10 @@ def main():
     log.info(f"Config loaded: {len(cfg['keywords']['required'])} required, "
              f"{len(cfg['keywords']['negative'])} negative keywords")
     log.info(f"Limits: linkedin={cfg['filters']['linkedin_max_daily']}/day, "
-             f"company_site={cfg['filters']['company_site_max_daily']}/day, "
-             f"prefer_company_site={cfg['filters']['prefer_company_site']}")
+             f"company_site={cfg['filters']['company_site_max_daily']}/day")
 
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
 
     try:
         loop.run_until_complete(init_scrapers())

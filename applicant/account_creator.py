@@ -5,7 +5,6 @@ from playwright.async_api import Page
 from core.config import get_config
 from core.logger import get_logger
 from core import database as db
-from applicant import field_resolver
 
 log = get_logger("account_creator")
 
@@ -73,6 +72,7 @@ class AccountCreator:
         return await self._create_account(page, url, domain)
 
     async def _create_account(self, page: Page, url: str, domain: str) -> dict | None:
+        from applicant import captcha
         email = self.user["email"]
         password = self.user.get("password_template", "QuickApply2026!")
         name = self.user["name"]
@@ -80,6 +80,14 @@ class AccountCreator:
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             await page.wait_for_timeout(2000)
+
+            check = await captcha.check_page(page)
+            if check["blocked"]:
+                captcha.notify(
+                    "QuickApply: Account creation blocked",
+                    f"{domain} - {check['reason']}"
+                )
+                return None
 
             needs_login = await self._detect_login_wall(page)
             if not needs_login:
@@ -113,6 +121,16 @@ class AccountCreator:
                 return None
 
             await page.wait_for_timeout(3000)
+
+            check = await captcha.check_page(page)
+            if check["blocked"]:
+                captcha.notify(
+                    "QuickApply: Signup verification",
+                    f"{domain} needs {check['reason']}"
+                )
+                if check["reason"] == "verification":
+                    await captcha.try_submit_contact(page, email, email)
+                return None
 
             error_indicators = await page.query_selector(
                 '.error, .alert-danger, [class*="error"], [role="alert"]'

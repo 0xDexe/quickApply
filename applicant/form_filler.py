@@ -7,8 +7,10 @@ from core.logger import get_logger
 from core import database as db
 from applicant import field_resolver
 from applicant.account_creator import AccountCreator
+from applicant import captcha
 
 log = get_logger("form_filler")
+
 
 class FormFiller:
     def __init__(self):
@@ -19,11 +21,42 @@ class FormFiller:
         self.fields_filled = 0
         self.resume_uploaded = False
 
-    async def apply_linkedin_easy(self, page: Page, job_id: int) -> dict:
+    async def _check_captcha(self, page: Page, company: str, title: str) -> str:
+        check = await captcha.check_page(page)
+        if not check["blocked"]:
+            return "clear"
+
+        reason = check["reason"]
+
+        if reason == "verification":
+            phone = self.user.get("phone", "")
+            email = self.user.get("email", "")
+            submitted = await captcha.try_submit_contact(page, phone, email)
+            if submitted:
+                captcha.notify(
+                    "QuickApply: Verification needed",
+                    f"[{company}] {title} - contact info submitted, check your phone/email"
+                )
+                return "verification_pending"
+
+        captcha.notify(
+            f"QuickApply: {reason.upper()}",
+            f"[{company}] {title} - manual action required. Retrigger with: "
+            f"python main.py --retrigger"
+        )
+        return reason
+
+    async def apply_linkedin_easy(self, page: Page, job_id: int,
+                                   company: str = "", title: str = "") -> dict:
         self.fields_filled = 0
         self.resume_uploaded = False
 
         try:
+            status = await self._check_captcha(page, company, title)
+            if status not in ("clear", "verification_pending"):
+                self._record(job_id, "linkedin_easy_apply", "captcha_blocked", status)
+                return {"status": "captcha_blocked", "error": status}
+
             apply_btn = await page.query_selector(
                 'button.jobs-apply-button, '
                 'button[data-control-name="jobdetails_topcard_inapply"], '
@@ -36,6 +69,11 @@ class FormFiller:
             await page.wait_for_timeout(2000)
 
             for step in range(10):
+                status = await self._check_captcha(page, company, title)
+                if status not in ("clear", "verification_pending"):
+                    self._record(job_id, "linkedin_easy_apply", "captcha_blocked", status)
+                    return {"status": "captcha_blocked", "error": status}
+
                 modal = await page.query_selector(
                     '.jobs-easy-apply-content, '
                     '.jobs-easy-apply-modal, '
@@ -45,8 +83,8 @@ class FormFiller:
                     break
 
                 inputs = await self._collect_fields(page)
-                for field_info in inputs:
-                    await self._fill_field(page, field_info)
+                for fi in inputs:
+                    await self._fill_field(page, fi)
                     await asyncio.sleep(random.uniform(0.2, 0.6))
 
                 file_inputs = await page.query_selector_all('input[type="file"]')
@@ -77,7 +115,7 @@ class FormFiller:
                 else:
                     break
 
-            self._record_application(job_id, "linkedin_easy_apply", "filled")
+            self._record(job_id, "linkedin_easy_apply", "filled")
             return {
                 "status": "filled",
                 "method": "linkedin_easy_apply",
@@ -87,10 +125,11 @@ class FormFiller:
 
         except Exception as e:
             log.error(f"LinkedIn Easy Apply failed for job {job_id}: {e}")
-            self._record_application(job_id, "linkedin_easy_apply", "error", str(e))
+            self._record(job_id, "linkedin_easy_apply", "error", str(e))
             return {"status": "error", "error": str(e)}
 
-    async def apply_company_site(self, context: BrowserContext, job_id: int, company_url: str) -> dict:
+    async def apply_company_site(self, context: BrowserContext, job_id: int,
+                                  company_url: str, company: str = "", title: str = "") -> dict:
         self.fields_filled = 0
         self.resume_uploaded = False
 
@@ -103,18 +142,33 @@ class FormFiller:
             await page.goto(company_url, wait_until="domcontentloaded", timeout=30000)
             await page.wait_for_timeout(3000)
 
+            status = await self._check_captcha(page, company, title)
+            if status not in ("clear", "verification_pending"):
+                self._record(job_id, "company_site", "captcha_blocked", status)
+                return {"status": "captcha_blocked", "error": status}
+
             apply_btn = await self._find_apply_button(page)
             if apply_btn:
                 await apply_btn.click()
                 await page.wait_for_timeout(2000)
 
+                status = await self._check_captcha(page, company, title)
+                if status not in ("clear", "verification_pending"):
+                    self._record(job_id, "company_site", "captcha_blocked", status)
+                    return {"status": "captcha_blocked", "error": status}
+
             for step in range(15):
+                status = await self._check_captcha(page, company, title)
+                if status not in ("clear", "verification_pending"):
+                    self._record(job_id, "company_site", "captcha_blocked", status)
+                    return {"status": "captcha_blocked", "error": status}
+
                 inputs = await self._collect_fields(page)
                 if not inputs:
                     break
 
-                for field_info in inputs:
-                    await self._fill_field(page, field_info)
+                for fi in inputs:
+                    await self._fill_field(page, fi)
                     await asyncio.sleep(random.uniform(0.3, 0.8))
 
                 file_inputs = await page.query_selector_all('input[type="file"]')
@@ -144,7 +198,7 @@ class FormFiller:
                 else:
                     break
 
-            self._record_application(job_id, "company_site", "filled")
+            self._record(job_id, "company_site", "filled")
             return {
                 "status": "filled",
                 "method": "company_site",
@@ -154,7 +208,7 @@ class FormFiller:
 
         except Exception as e:
             log.error(f"Company site apply failed for job {job_id}: {e}")
-            self._record_application(job_id, "company_site", "error", str(e))
+            self._record(job_id, "company_site", "error", str(e))
             return {"status": "error", "error": str(e)}
 
         finally:
@@ -183,8 +237,7 @@ class FormFiller:
 
         for el in inputs:
             try:
-                visible = await el.is_visible()
-                if not visible:
+                if not await el.is_visible():
                     continue
             except Exception:
                 continue
@@ -193,6 +246,8 @@ class FormFiller:
             name = await el.get_attribute("name") or await el.get_attribute("id") or ""
             placeholder = await el.get_attribute("placeholder") or ""
             aria_label = await el.get_attribute("aria-label") or ""
+
+            is_mandatory = await self._check_mandatory(el, page)
 
             label_text = ""
             try:
@@ -225,10 +280,39 @@ class FormFiller:
                 "type": field_type,
                 "name": name,
                 "label": label,
-                "options": options
+                "options": options,
+                "mandatory": is_mandatory
             })
 
         return fields
+
+    async def _check_mandatory(self, el: ElementHandle, page: Page) -> bool:
+        try:
+            required = await el.get_attribute("required")
+            if required is not None:
+                return True
+
+            aria_req = await el.get_attribute("aria-required")
+            if aria_req == "true":
+                return True
+
+            has_star = await el.evaluate("""e => {
+                if (e.id) {
+                    let label = document.querySelector('label[for="' + e.id + '"]');
+                    if (label && label.textContent.includes('*')) return true;
+                }
+                let parent = e.closest('.field, .form-group, .form-field, label');
+                if (parent) {
+                    let label = parent.querySelector('label, .label, legend');
+                    if (label && label.textContent.includes('*')) return true;
+                    let req = parent.querySelector('.required, .required-indicator, abbr[title="required"]');
+                    if (req) return true;
+                }
+                return false;
+            }""")
+            return bool(has_star)
+        except Exception:
+            return False
 
     async def _fill_field(self, page: Page, field_info: dict):
         el = field_info["element"]
@@ -236,16 +320,20 @@ class FormFiller:
         label = field_info["label"]
         name = field_info["name"]
         options = field_info["options"]
+        mandatory = field_info["mandatory"]
 
         if ftype == "file":
             return
 
-        resolution = field_resolver.resolve(label, name, ftype, options)
+        resolution = field_resolver.resolve(label, name, ftype, options, is_mandatory=mandatory)
         mapped_key = resolution["mapped_key"]
         value = resolution.get("value", "")
 
         if mapped_key in ("__skip__", "__unknown__") or not value:
-            log.warning(f"Skipping field: {label or name} (mapped={mapped_key})")
+            if mandatory and not value:
+                log.warning(f"MANDATORY field has no answer: {label or name} (mapped={mapped_key})")
+            else:
+                log.info(f"Skipping: {label or name} (mapped={mapped_key})")
             return
 
         try:
@@ -259,7 +347,8 @@ class FormFiller:
                 await el.type(value, delay=random.randint(30, 80))
 
             self.fields_filled += 1
-            log.info(f"Filled: {label or name} = {value[:40]}")
+            tag = "[MANDATORY] " if mandatory else ""
+            log.info(f"Filled: {tag}{label or name} = {value[:60]}")
         except Exception as e:
             log.warning(f"Could not fill {label or name}: {e}")
 
@@ -302,7 +391,7 @@ class FormFiller:
         except Exception as e:
             log.error(f"Resume upload failed: {e}")
 
-    def _record_application(self, job_id: int, method: str, status: str, error: str = None):
+    def _record(self, job_id: int, method: str, status: str, error: str = None):
         db.execute(
             """INSERT INTO applications (job_id, apply_method, status, fields_filled, resume_uploaded, error_message)
                VALUES (?, ?, ?, ?, ?, ?)""",
