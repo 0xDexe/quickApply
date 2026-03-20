@@ -1,0 +1,43 @@
+import hashlib
+import json
+from core import database as db
+from core.logger import get_logger
+
+log = get_logger("field_cache")
+
+def fingerprint(label: str, name: str, field_type: str, options: list[str] = None) -> str:
+    raw = json.dumps({
+        "label": label.lower().strip(),
+        "name": name.lower().strip(),
+        "type": field_type.lower().strip(),
+        "options": sorted([o.lower().strip() for o in (options or [])])
+    }, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+def lookup(fp: str) -> dict | None:
+    row = db.fetch_one(
+        "SELECT mapped_key, mapped_value FROM field_cache WHERE fingerprint = ?",
+        (fp,)
+    )
+    if row:
+        db.execute(
+            "UPDATE field_cache SET hit_count = hit_count + 1, last_used = CURRENT_TIMESTAMP WHERE fingerprint = ?",
+            (fp,)
+        )
+        log.info(f"Cache HIT for {fp[:8]}... -> {row['mapped_key']}")
+        return {"mapped_key": row["mapped_key"], "mapped_value": row["mapped_value"]}
+    return None
+
+def store(fp: str, label: str, name: str, field_type: str,
+          mapped_key: str, mapped_value: str, source: str = "claude"):
+    db.execute(
+        """INSERT OR REPLACE INTO field_cache
+           (fingerprint, label, field_name, field_type, mapped_key, mapped_value, source)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (fp, label, name, field_type, mapped_key, mapped_value, source)
+    )
+    log.info(f"Cache STORE {fp[:8]}... -> {mapped_key}={mapped_value[:30]} (source={source})")
+
+def stats() -> dict:
+    row = db.fetch_one("SELECT COUNT(*) as total, SUM(hit_count) as hits FROM field_cache")
+    return {"total_entries": row["total"], "total_hits": row["hits"] or 0}
